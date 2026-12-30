@@ -29,7 +29,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # ---------- gcc：ubuntu-latest 镜像已预装 build-essential，直接校验版本 ----------
       - name: Check gcc (system)
@@ -37,7 +37,7 @@ jobs:
 
       # ---------- Go：系统 go + 模块/构建缓存 ----------
       - name: Setup Go (system)
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version: '1.22'
           cache: true
@@ -61,7 +61,7 @@ jobs:
 
       # ---------- Python：系统 python3 + pip 缓存 ----------
       - name: Setup Python (system)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.x'
           cache: pip
@@ -99,7 +99,7 @@ jobs:
 
       - name: Upload build artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: build-${{ github.sha }}
           path: build/
