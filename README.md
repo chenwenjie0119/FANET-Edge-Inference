@@ -72,8 +72,8 @@ bash Tools/sitl_multiple_run.sh 2   # two vehicles
 mavlink-routerd -e 127.0.0.1:14550 127.0.0.1:14540 127.0.0.1:14541
 
 # 3. Pull telemetry (another terminal)
-pip install pymavlink
-python3 examples/telemetry/telemetry.py --endpoint udp:127.0.0.1:14550
+python3 -m pip install -r requirements.txt
+python3 examples/telemetry/telemetry.py --endpoint udpin:0.0.0.0:14550
 
 # 4. Start node discovery/heartbeat (two-node demo, two more terminals)
 cd examples/heartbeat
@@ -82,6 +82,36 @@ NODE_ID=uav-2 go run .
 ```
 
 See `docs/04-simulation.md` and `docs/06-roadmap.md`.
+
+## Build & Self-check
+
+C targets build with `make` (gcc on Linux / WSL / Raspberry Pi). Go modules build with `go`.
+Python only needs `pymavlink` (see `requirements.txt`).
+
+```bash
+make              # build all C targets into build/
+make go           # build the three Go modules into build/
+make py           # Python syntax check, no third-party install
+make test         # run Python + Go unit tests (worker tests need no pymavlink)
+make check        # one command: build + run self-checks and unit tests
+make clean        # remove build/ and __pycache__
+```
+
+On Windows (no gcc on PATH) use the wrapper, which borrows WSL's gcc for C and the local Go toolchain for Go:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\stage0-check.ps1
+```
+
+What `make check` / `stage0-check` actually verifies:
+
+1. `stage0/c/udp_gateway.c` compiles clean; main gateway `stage1/c/gateway.c` compiles with `-Wall -Wextra -Werror` zero warnings, passes `--help` and missing-arg exit-code smoke checks
+2. `worker.py` / `telemetry.py` pass byte-compilation, and `worker.py` unit tests pass (battery bounds, RTL state machine, non-blocking poster queue)
+3. Telemetry topology: worker defaults to `udpin:0.0.0.0:14550`, matching the gateway's sendto target
+4. Safety guards: no `recvfrom(..., NULL, NULL)` left in the C gateways; no iptables + netem double drop in the netem script
+5. When `go` is available, `go vet` and `go test` run across all three Go modules
+
+Python runtime dependency: `python3 -m pip install -r requirements.txt`.
 
 ## Documentation Index
 

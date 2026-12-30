@@ -90,72 +90,53 @@
 
 ## 下一步行动计划（Stage 2 起步）
 
-下面按周拆解，每步都在双树莓派上可独立验证，不依赖真机试飞。
+以下按周拆解执行清单。状态列统一为 **[ ] 待办 / [x] 已完成**；类型列统一为 **硬件依赖**（需实物到位后才能推进）或 **纯软件**（不阻塞进度，可提前做）。
+「前置完成」指该项所需能力已在不依赖 Stage 2 硬件的前提下，于本轮仓库修复中提前落地，表中以 `[x]` 标记并在文末列出对应改动。
 
 ### 第 1 周：地面双节点链路打通
 
-1. 硬件准备：树莓派 4B/5 ×2，配同型号 USB 网卡（RTL8812AU），避免驱动版本不一致导致 mesh 建链失败。
-2. 驱动编译（Raspberry Pi OS Lite Bookworm）：
-
-```bash
-sudo apt install -y raspberrypi-kernel-headers bc dkms git
-git clone https://github.com/aircrack-ng/rtl8812au.git
-cd rtl8812au && sudo make dkms_install
-iw list | grep -A8 "Supported interface modes"   # 需出现 mesh point
-```
-
-3. 802.11s 最小原型（先验连通，不求规模）：
-
-```bash
-sudo iw dev wlan1 interface add mesh0 type mp
-sudo iw dev mesh0 mesh join fanet-mesh freq 5180
-sudo ip link set mesh0 up
-sudo ip addr add 10.10.0.1/24 dev mesh0        # 对端用 10.10.0.2
-```
-
-4. batman-adv 多跳路线（Stage 2 主用）：
-
-```bash
-sudo modprobe batman_adv
-sudo batctl if add wlan1
-sudo ip link set bat0 up
-sudo batctl n && sudo batctl o
-```
-
-5. 验收：`ping -c 100 10.10.0.2` 丢包 0，`batctl o` 能看到对端 originator，`iw dev mesh0 station dump` 信号强度稳定。
+| # | 任务 | 类型 | 状态 | 验收标准 |
+|---|------|------|------|----------|
+| 1.1 | 硬件准备：树莓派 4B/5 ×2，配同型号 USB 网卡（RTL8812AU），避免驱动版本不一致导致 mesh 建链失败 | **硬件依赖** | [ ] | — |
+| 1.2 | 驱动编译（Raspberry Pi OS Lite Bookworm）：<br>`sudo apt install -y raspberrypi-kernel-headers bc dkms git && cd rtl8812au && sudo make dkms_install` | 硬件依赖<br>(需 1.1 网卡) | [ ] | `iw list \| grep -A8 "Supported interface modes"` 出现 `mesh point` |
+| 1.3 | 802.11s 最小原型（先验连通，不求规模）：<br>`sudo iw dev wlan1 interface add mesh0 type mp; sudo iw dev mesh0 mesh join fanet-mesh freq 5180; sudo ip link set mesh0 up; sudo ip addr add 10.10.0.1/24 dev mesh0` | 硬件依赖<br>(需 1.1 网卡) | [ ] | 对端用 10.10.0.2 能 ping 通 |
+| 1.4 | batman-adv 多跳路由（Stage 2 主用）：<br>`sudo modprobe batman_adv; sudo batctl if add wlan1; sudo ip link set bat0 up; sudo batctl n && sudo batctl o` | 硬件依赖<br>(需 1.1 网卡) | [ ] | `batctl o` 能看到对端 originator |
+| 1.5 | 验收：丢包 0 与邻居表稳定 | 硬件依赖<br>(需 1.1 网卡) | [ ] | `ping -c 100 10.10.0.2` 丢包 0；`iw dev mesh0 station dump` 信号强度稳定 |
 
 ### 第 2 周：节点发现与心跳改造
 
-- 用 memberlist（hashicorp）替换 `examples/heartbeat` 里的 UDP 组播示例，端口 7946 TCP/UDP，绑定 bat0 地址。
-- 心跳周期 500ms，节点超时判定 3 次未响应即剔除。
-- 验收：拔掉对端电源后 3 秒内成员表移除该节点；重上电 2 秒内重新加入，master 侧无进程退出现象。
+| # | 任务 | 类型 | 状态 | 验收标准 |
+|---|------|------|------|----------|
+| 2.1 | 用 memberlist（hashicorp）替换 examples/heartbeat 里的 UDP 组播示例，端口 7946 TCP/UDP，绑定 bat0 地址 | 硬件依赖<br>(需 1.4 bat0) | [ ] | master 侧无进程退出现象 |
+| 2.2 | 心跳周期 500ms，节点超时判定 3 次未响应即剔除 | 硬件依赖<br>(需 1.4 bat0) | [ ] | 拔掉对端电源后 3s 内成员表移除该节点；重上电 2s 内重新加入 |
 
 ### 第 3 周：视频链路
 
-```bash
-# 发送端（采集端）
-gst-launch-1.0 v4l2src device=/dev/video0 ! video/x-raw,width=1280,height=720,framerate=30/1 \
-  ! x264enc tune=zerolatency bitrate=2000 ! rtph264pay ! udpsink host=10.10.0.2 port=5600
-# 接收端（推理端）
-gst-launch-1.0 udpsrc port=5600 ! application/x-rtp,encoding-name=H264 \
-  ! rtph264depay ! avdec_h264 ! autovideosink
-```
+| # | 任务 | 类型 | 状态 | 验收标准 |
+|---|------|------|------|----------|
+| 3.1 | GStreamer 发送端：v4l2src → x264enc tune=zerolatency bitrate=2000 → rtph264pay → udpsink host=10.10.0.2 port=5600 | 硬件依赖<br>(需 1.4 bat0) | [ ] | 接收端 udpsrc:5600 → rtph264depay → avdec_h264 → autovideosink 正常播放 |
+| 3.2 | 视频流跨 mesh 传输 1080p @ 20fps 无明显卡顿（或明确记录瓶颈参数） | 硬件依赖<br>(需 1.4 bat0) | [ ] | 连续播放 20min 不中断，端到端延迟 <300ms（秒表打点法实测） |
 
-验收：1280×720@25fps 连续播放 20 分钟不中断，端到端延迟 <300ms（用秒表打点法实测）。
+### 第 4 周：弱网压测与数据留档（前置条件已由本轮修复补齐）
 
-### 第 4 周：弱网压测与数据留档
-
-```bash
-cd stage1/netem && sudo ./asymmetric-test.sh start mesh0 30 5   # 30% 丢包 / 5ms 抖动
-# 复现视频卡顿与心跳误判后，记录恢复参数，再执行 stop
-sudo ./asymmetric-test.sh stop mesh0
-```
-
-- 记录矩阵：丢包率 × 带宽限制下的视频帧率、心跳感知延迟、节点误剔除次数，写入 `docs/` 下的实测表格。
-- 这批数据是 Issue #1 里"真机未验证"的直接证据，也是后续论文/毕设的核心素材。
+| # | 任务 | 类型 | 状态 | 验收标准 |
+|---|------|------|------|----------|
+| 4.1 | 压测脚本参数化能力：`cd stage1/netem && sudo ./asymmetric-test.sh start <iface> <loss%> <delay>`，支持任意接口名、丢包率、抖动参数 | 纯软件 | [x] | 脚本不再硬编码接口名与丢包率，可被 `LOSS`/`DELAY` 环境变量覆盖 |
+| 4.2 | 在 bat0 上实际执行 30% 丢包 / 5ms 抖动压测（`sudo bash asymmetric-test.sh start bat0 30 0ms 5ms` → `stop`，四位置参数依次为 iface / loss% / delay / jitter），复现视频卡顿与心跳误判并记录恢复参数 | 硬件依赖<br>(需 1.4 bat0) | [ ] | 停止丢包后视频与心跳均在 10s 内自行恢复；`stop` 后 `tc qdisc show` 无残留规则 |
+| 4.3 | 记录矩阵：丢包率 × 带宽限制下的视频帧率、心跳感知延迟、节点误剔除次数，写入 docs/ 实测表格 | 硬件依赖<br>(需 1.4 bat0) | [ ] | 数据可作为论文实测章节素材，并能支撑 Stage 3 分级推理的取舍论证 |
 
 ### Stage 3 前置（可与上面并行）
 
-- 单节点 k3s：`curl -sfL https://get.k3s.io | sh -`，确认 ARM64 容器可调度。
-- llama.cpp 在树莓派上编译跑通 Q4 量化小模型，记录 tokens/s 基线，作为分层推理的对照数据。
-- exo 双节点分组：先在两台机器手工跑通分组与 tensor 切分，再迁到 k8s。
+| # | 任务 | 类型 | 状态 | 备注 |
+|---|------|------|------|------|
+| S3-1 | 单节点 k3s：`curl -sfL https://get.k3s.io \| sh -`，确认 ARM64 容器可调度 | 硬件依赖<br>(需树莓派) | [ ] | — |
+| S3-2 | llama.cpp 树莓派编译 Q4 量化小模型，记录 tokens/s 基线作为分层推理对照 | 硬件依赖<br>(需树莓派) | [ ] | 记录基线供后续对比 |
+| S3-3 | exo 双节点手工跑通分组与 tensor 切分，再迁到 k8s | 硬件依赖<br>(需 2 台树莓派) | [ ] | 先在两台机器上手动验证 |
+
+#### 本轮已前置完成的阶段 2 相关能力
+
+- **P0-2 netem 双重丢包修复**（`stage1/netem/asymmetric-test.sh`）：删除 iptables 随机丢包叠加段，下行丢包唯一施加点改为 ifb0 netem，并增加 `LOSS`/`DELAY` 环境变量覆盖能力。该修复使仓库具备正确的弱网压测基准工具，是第 4 周压测与留档工作的前提（对应 4.1 已标记 `[x]`）。
+- **`scripts/stage0-check.sh` 新增 P0 回归护栏**：网关不得残留 `recvfrom(..., NULL, NULL)`、netem 不得叠加 iptables 丢包，防止后续开发回退到不安全写法。
+- **统一构建入口 `Makefile`**：`make check` 一条命令覆盖 C 目标编译零告警、Python 语法检查与上述回归护栏，为第 1 周的驱动/mesh 验证提供可复用的本机自检基线。
+- **GitHub Actions CI（`.github/workflows/ci.yml`）**：push / pull_request 到 main 时在 ubuntu-latest 上完成 gcc + go + python3 全链路构建与 `make check`。Stage 2 起任何 mesh / 心跳 / 视频改造提交都会先过这道自动门禁，避免在只有树莓派可验的环境下引入低层回归。
+- **Go 模块版本统一（全部 `go 1.22`）**：`stage1/go/go.mod` 由 `1.21` 升至 `1.22`，与 stage0 / examples 对齐，使第 2 周引入 memberlist（要求较新 Go 与 modules 语义）时不存在跨模块版本分裂风险。

@@ -72,8 +72,8 @@ bash Tools/sitl_multiple_run.sh 2   # 双机
 mavlink-routerd -e 127.0.0.1:14550 127.0.0.1:14540 127.0.0.1:14541
 
 # 3. 拉遥测（另开终端）
-pip install pymavlink
-python3 examples/telemetry/telemetry.py --endpoint udp:127.0.0.1:14550
+python3 -m pip install -r requirements.txt
+python3 examples/telemetry/telemetry.py --endpoint udpin:0.0.0.0:14550
 
 # 4. 启动节点发现/心跳（双节点演示，另开两个终端）
 cd examples/heartbeat
@@ -82,6 +82,36 @@ NODE_ID=uav-2 go run .
 ```
 
 详见 `docs/04-simulation.md` 与 `docs/06-roadmap.md`。
+
+## 构建与自检
+
+C 目标用 `make`（Linux / WSL / 树莓派上的 gcc）编译，Go 模块用 `go` 编译，
+Python 只依赖 `pymavlink`（见 `requirements.txt`）。
+
+```bash
+make              # 编译全部 C 目标到 build/
+make go           # 编译三个 Go 模块到 build/
+make py           # Python 语法自检，不装第三方包
+make test         # 运行 Python + Go 单元测试（worker 测试无需 pymavlink）
+make check        # 一条命令：构建 + 跑自检与单元测试
+make clean        # 清理 build/ 与 __pycache__
+```
+
+Windows 上默认没有 gcc，用下面的包装脚本：C 交给 WSL 的 gcc，Go 用本机 go。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\stage0-check.ps1
+```
+
+`make check` / `stage0-check` 实际校验的内容：
+
+1. `stage0/c/udp_gateway.c` 编译通过；主力网关 `stage1/c/gateway.c` 在 `-Wall -Wextra -Werror` 下零告警编译，`--help` 与缺参退出码冒烟通过
+2. `worker.py` / `telemetry.py` 通过字节码编译，`worker.py` 单元测试（电量边界、RTL 状态机、非阻塞上报队列）通过
+3. 遥测拓扑：worker 默认 `udpin:0.0.0.0:14550`，与网关 sendto 目标一致
+4. 安全护栏：C 网关内不残留 `recvfrom(..., NULL, NULL)`；netem 脚本不再叠加 iptables 丢包
+5. 本机有 `go` 时自动执行三个 Go 模块的 `go vet` 与 `go test`
+
+Python 运行期依赖：`python3 -m pip install -r requirements.txt`。
 
 ## 文档导航
 

@@ -7,6 +7,10 @@
  *        --(本程序)--> sendto 127.0.0.1:14550   (遥测出口, worker 监听)
  *        --(本程序)--> bind  127.0.0.1:14540   (指令入口, 地面指令 -> 串口 -> 飞控)
  *
+ * 指令入口安全：14540 收到的字节会原样写进飞控串口，因此这里只 bind 本机回环，
+ * 且 recvfrom 会取回源地址、仅接受 127.0.0.1 发来的包，其余直接丢弃。
+ * 需要跨机控飞（地面站直连树莓派）请改用 gateway.c，它支持 --bind / --allow 白名单。
+ *
  * 特性：
  *   1. termios 8N1 / 57600 / 非阻塞读取（VMIN=0, VTIME=1）
  *   2. poll 同时监听串口与 UDP 指令口，双向转发不阻塞
@@ -17,6 +21,7 @@
  * 编译: gcc -O2 -o mavlink_serial_gateway mavlink_serial_gateway.c
  * 运行: sudo ./mavlink_serial_gateway [/dev/ttyAMA0]
  */
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -115,7 +120,8 @@ static int serial_write_all(int fd, const char *buf, size_t len)
 
 /* ---------- UDP ---------- */
 
-/* 创建 UDP server 并 bind 到 0.0.0.0:port（指令入口）。 */
+/* 创建 UDP server 并 bind 到 127.0.0.1:port（指令入口）。
+ * 只绑回环：全文默认拓扑就是"地面指令来自本机"，没有跨机需求时不该监听所有网卡。 */
 static int udp_server_init(int port)
 {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -131,7 +137,7 @@ static int udp_server_init(int port)
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons((uint16_t)port);
 
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
@@ -139,6 +145,8 @@ static int udp_server_init(int port)
         close(fd);
         return -1;
     }
+    printf("[gw] cmd inlet bound on 127.0.0.1:%d\n", port);
+    fflush(stdout);
     return fd;
 }
 
@@ -243,7 +251,23 @@ int main(int argc, char **argv)
         /* ---- 地面 -> 飞控：UDP 14540 收到的指令写回串口（断开时丢弃并提示） ---- */
         if (fds[1].revents & POLLIN) {
             char buf[BUF_SIZE];
-            ssize_t n = recvfrom(udp_cmd, buf, sizeof(buf), 0, NULL, NULL);
+            struct sockaddr_in src;
+            socklen_t src_len = sizeof(src);
+            ssize_t n = recvfrom(udp_cmd, buf, sizeof(buf), 0,
+                                 (struct sockaddr *)&src, &src_len);
+            if (n > 0 && src.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
+                /* 非本机来源直接丢：这些字节最终会进飞控串口，不能放行 */
+                static unsigned long denied = 0;
+                denied++;
+                if (denied <= 5 || denied % 100 == 0) {
+                    char ip[INET_ADDRSTRLEN];
+                    inet_ntop(AF_INET, &src.sin_addr, ip, sizeof(ip));
+                    printf("[gw] cmd rejected from %s:%u (not loopback, total %lu)\n",
+                           ip, (unsigned)ntohs(src.sin_port), denied);
+                    fflush(stdout);
+                }
+                n = 0;
+            }
             if (n > 0) {
                 if (serial >= 0) {
                     serial_write_all(serial, buf, (size_t)n);

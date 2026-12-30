@@ -1,16 +1,17 @@
 // master: Stage 0 地面站 Master。
 //
-// HTTP :8080
+// HTTP :8080（可用 -addr 覆盖）
 //
 //	POST /api/v1/heartbeat  接收 Worker 心跳 JSON（worker.py）
-//	GET  /api/v1/nodes      查询在线节点表
+//	GET  /api/v1/nodes      查询在线节点表：{"nodes":[...]}
 //
-// 超过 3 秒未收到心跳 -> 标记 offline。
+// 超过 3 秒未收到心跳 -> 标记 offline；离线超过 10 分钟自动清理节点条目。
 // 零第三方依赖，标准库 net/http 即可。
 package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
 	"net/http"
@@ -19,9 +20,12 @@ import (
 )
 
 const (
-	addr         = ":8080"
-	offlineAfter = 3 * time.Second
-	sweepEvery   = 500 * time.Millisecond
+	defaultAddr   = ":8080"
+	offlineAfter  = 3 * time.Second
+	offlineRetain = 10 * time.Minute
+	maxNodes      = 1024
+	maxBodyBytes  = 64 << 10
+	sweepEvery    = 500 * time.Millisecond
 )
 
 type Heartbeat struct {
@@ -60,35 +64,42 @@ type Node struct {
 type Registry struct {
 	mu    sync.Mutex
 	nodes map[string]*Node
+	now   func() time.Time
 }
 
 func NewRegistry() *Registry {
-	return &Registry{nodes: make(map[string]*Node)}
+	return &Registry{nodes: make(map[string]*Node), now: time.Now}
 }
 
-// upsert 记录一次心跳，节点立即置为 online。
-func (r *Registry) upsert(hb Heartbeat) {
+// upsert 记录一次心跳，节点立即置为 online；超出节点数上限且为新节点时返回 false。
+func (r *Registry) upsert(hb Heartbeat) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n, ok := r.nodes[hb.NodeID]
 	if !ok {
+		if len(r.nodes) >= maxNodes {
+			return false
+		}
 		n = &Node{ID: hb.NodeID}
 		r.nodes[hb.NodeID] = n
 	}
 	n.Status = "online"
-	n.LastSeen = time.Now()
+	n.LastSeen = r.now()
 	n.LastBeat = &hb
+	return true
 }
 
-// sweep 扫描超时节点，仅 online -> offline 时打印。
+// sweep 扫描超时节点，online -> offline 打印一次；离线超期节点清理。
 func (r *Registry) sweep() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := time.Now()
+	now := r.now()
 	for id, n := range r.nodes {
 		if n.Status == "online" && now.Sub(n.LastSeen) > offlineAfter {
 			n.Status = "offline"
 			fmt.Printf("[registry] node %s OFFLINE (no heartbeat > %s)\n", id, offlineAfter)
+		} else if n.Status == "offline" && now.Sub(n.LastSeen) > offlineRetain {
+			delete(r.nodes, id)
 		}
 	}
 }
@@ -103,44 +114,58 @@ func (r *Registry) snapshot() []Node {
 	return out
 }
 
-// count 返回已注册节点数（轻量查询，避免为取数量做全量快照拷贝）。
-func (r *Registry) count() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.nodes)
-}
-
-func main() {
-	reg := NewRegistry()
-
-	http.HandleFunc("/api/v1/heartbeat", func(w http.ResponseWriter, req *http.Request) {
+func heartbeatHandler(reg *Registry) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
 		if req.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		req.Body = http.MaxBytesReader(w, req.Body, maxBodyBytes)
 		var hb Heartbeat
 		if err := json.NewDecoder(req.Body).Decode(&hb); err != nil {
-			http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
+			http.Error(w, "bad json or body too large", http.StatusBadRequest)
 			return
 		}
-		if hb.NodeID == "" {
-			http.Error(w, "node_id required", http.StatusBadRequest)
+		if hb.NodeID == "" || len(hb.NodeID) > 128 {
+			http.Error(w, "node_id required (1..128 chars)", http.StatusBadRequest)
 			return
 		}
-		reg.upsert(hb)
+		if !reg.upsert(hb) {
+			http.Error(w, "too many registered nodes", http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status": "ok",
 			"node":   hb.NodeID,
-			"nodes":  reg.count(),
+			"nodes":  len(reg.snapshot()),
 		})
-	})
+	}
+}
 
-	http.HandleFunc("/api/v1/nodes", func(w http.ResponseWriter, req *http.Request) {
+func nodesHandler(reg *Registry) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"nodes": reg.snapshot()})
-	})
+		_ = json.NewEncoder(w).Encode(map[string]any{"nodes": reg.snapshot()})
+	}
+}
 
+func newMux(reg *Registry) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/heartbeat", heartbeatHandler(reg))
+	mux.HandleFunc("/api/v1/nodes", nodesHandler(reg))
+	return mux
+}
+
+func main() {
+	addr := flag.String("addr", defaultAddr, "HTTP listen address")
+	flag.Parse()
+
+	reg := NewRegistry()
 	go func() {
 		t := time.NewTicker(sweepEvery)
 		defer t.Stop()
@@ -149,6 +174,14 @@ func main() {
 		}
 	}()
 
-	log.Println("master listening on", addr)
-	log.Fatal(http.ListenAndServe(addr, nil))
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           newMux(reg),
+		ReadHeaderTimeout: 2 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       15 * time.Second,
+	}
+	log.Println("master listening on", *addr)
+	log.Fatal(srv.ListenAndServe())
 }

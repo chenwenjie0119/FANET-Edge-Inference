@@ -1,0 +1,10 @@
+# FANET-Edge-Inference Python 运行期依赖
+#
+# 安装：python3 -m pip install -r requirements.txt
+#
+# 说明：
+#   - worker.py / telemetry.py 除 pymavlink 外只用标准库（urllib / json / argparse / time）。
+#   - pymavlink 的版本下限按 2.4.37 取（MAVLink v2 与 mavutil udpin: 前缀均稳定），
+#     不锁死小版本，避免树莓派上 pip 拉不到精确版本。
+
+pymavlink>=2.4.37,<3.0

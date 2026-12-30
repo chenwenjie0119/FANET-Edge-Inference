@@ -91,13 +91,35 @@ BATTERY_WARN=90 python3 worker.py   # 电量 <90% 触发红色告警 + 返航指
 
 ## C 网关（可选进阶）
 
-替代 mavlink-router：bind 14540 收 SITL 原始 MAVLink 字节流，原封转发 14550。
+替代 mavlink-router：bind 14540 收 SITL 原始 MAVLink 字节流，原封转发到 `--telemetry` 指定地址（默认 14550）。
 
 ```bash
+# 方式 1：在仓库根目录统一构建（推荐，输出到 build/）
+make c
+./build/stage0/udp_gateway
+
+# 方式 2：单文件直接编译
 cd stage0/c
 gcc -O2 -o udp_gateway udp_gateway.c
-./udp_gateway
-# 日志: udp gateway: 14540 -> 127.0.0.1:14550
+./udp_gateway --telemetry 127.0.0.1:14550
+# 日志: udp gateway: 127.0.0.1:14540 -> 127.0.0.1:14550
 ```
 
-停掉 mavlink-router 后 worker 仍连 14550，数据改由 C 网关转发。协议无状态，worker 无需改动。
+参数：
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--bind <ip>` | `127.0.0.1` | 指令入口监听地址；默认只接本机，避免同网段主机向网关灌包 |
+| `--telemetry <ip:port>` | `127.0.0.1:14550` | 遥测转发目标，可指向另一台机器上的 worker |
+
+**接收端必须是监听模式（重要）**：本网关只做 `sendto`，不学习发送方地址、也不监听 14550。
+因此 worker 必须用 `udpin:` 先占住端口：
+
+```bash
+python3 worker.py --endpoint udpin:0.0.0.0:14550
+```
+
+用 `udp:127.0.0.1:14550`（客户端模式）时，worker 从不监听端口，网关发出的遥测帧会被直接丢弃，表现为「worker 一直卡在 `wait_heartbeat`」。
+
+先停掉 mavlink-router 再启动本网关，否则 14540 端口冲突。协议无状态，worker 逻辑不需要改动。
+

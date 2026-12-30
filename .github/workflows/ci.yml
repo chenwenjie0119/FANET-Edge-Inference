@@ -1,0 +1,107 @@
+# FANET-Edge-Inference — GitHub Actions CI
+#
+# 触发：push / pull_request 到 main
+# 环境：ubuntu-latest（系统 gcc + 系统 go + 系统 python3）
+# 内容：C 目标用系统 gcc、Go 目标用系统 go、Python 语法检查、P0 回归护栏
+#
+# 说明：
+#   - 不依赖 WSL：scripts/stage0-check.sh 在 Linux 内核上直接本机执行。
+#   - 第三方 Python 运行期依赖（pymavlink）单独安装，供 worker.py / telemetry.py 实跑使用；
+#     `make py` 本身只做 py_compile，不 import 第三方包。
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-check:
+    name: build-and-check (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ---------- gcc：ubuntu-latest 镜像已预装 build-essential，直接校验版本 ----------
+      - name: Check gcc (system)
+        run: gcc --version | head -n1
+
+      # ---------- Go：系统 go + 模块/构建缓存 ----------
+      - name: Setup Go (system)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache: true
+          cache-dependency-path: |
+            stage0/go/go.mod
+            stage1/go/go.mod
+            examples/heartbeat/go.mod
+
+      - name: Verify Go module versions are unified
+        run: |
+          set -eu
+          want="1.22"
+          for f in stage0/go/go.mod stage1/go/go.mod examples/heartbeat/go.mod; do
+            got=$(awk '$1=="go"{print $2; exit}' "$f")
+            echo "$f -> go $got"
+            if [ "$got" != "$want" ]; then
+              echo "::error file=$f::go 版本应为 $want，实际为 $got"
+              exit 1
+            fi
+          done
+
+      # ---------- Python：系统 python3 + pip 缓存 ----------
+      - name: Setup Python (system)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install pymavlink
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt
+          python3 -c "import pymavlink, sys; print('pymavlink', pymavlink.__version__, 'on', sys.version.split()[0])"
+
+      # ---------- 构建 + 自检 ----------
+      - name: Build C targets (system gcc)
+        run: make clean && make c
+
+      - name: Build Go targets (system go)
+        run: make go
+
+      - name: Python syntax check
+        run: make py
+
+      - name: Self-check (make check)
+        run: make check
+
+      - name: Unit tests (make test)
+        run: make test
+
+      - name: Shellcheck scripts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          shellcheck -x scripts/stage0-check.sh stage0/scripts/sitl-up.sh \
+            stage1/scripts/setup-serial.sh stage1/scripts/serial-test.sh \
+            stage1/netem/asymmetric-test.sh
+
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ github.sha }}
+          path: build/
+          if-no-files-found: ignore
+          retention-days: 7

@@ -93,13 +93,30 @@ sudo ./gateway serial                # Stage 1 真机串口桥，默认 /dev/tty
 ```
 
 `gateway.c` 是 `mavlink_serial_gateway.c` 与 `udp_gateway.c` 的二合一（子命令选择模式），
-部署只编译一个文件。旧的两个程序仍保留可用；断线重连为非阻塞实现
-（记录下次重连时间戳，期间不 sleep、UDP 指令不断流）。
+部署只编译一个文件。旧的两个程序仍保留可用。当前实现的非阻塞与可靠性细节：
+
+- 串口写方向采用 64 KiB 环形队列 + `poll(POLLOUT)` 非阻塞写出，替代旧的 `usleep` 自旋重试，
+  弱网或串口拥塞时不会卡住上行遥测读取；断链期间未发出的旧指令在重连时直接丢弃，防过期指令回放。
+- 每轮 `poll` 有界排空串口与 UDP 输入（`MSG_DONTWAIT`），兼顾突发吞吐与双向公平。
+- 断线指数退避 1s→2s→…→30s 叠加 0~25% 随机抖动，避免多机同时上电同步重连碰撞；
+  重开串口时自动 `tcflush` 清空残留字节；`SIGINT`/`SIGTERM` 优雅关闭退出。
 
 端口约定：
 
-- UDP **14550**：遥测出口（网关 sendto，worker 监听，与 Stage 0 一致）
+- UDP **14550**：遥测出口（网关 sendto 到 `--telemetry`，worker 用 `udpin:` 监听，与 Stage 0 一致）
 - UDP **14540**：指令入口（网关 bind，地面指令 → 写回串口 → 飞控）
+
+**指令入口安全（默认只允许本机）**：14540 收到的字节会原样写进飞控串口，等于谁发包谁控机。
+网关因此默认 `--bind 127.0.0.1`，并在 `recvfrom` 取回源地址做白名单校验，
+非白名单来源直接丢弃并限流打日志（`[gw] cmd rejected from ...`）。
+旧版 `mavlink_serial_gateway.c` 曾 bind `0.0.0.0` 且不校验来源，同网段任何主机都能向飞控注入 MAVLink 指令；
+两个网关现已统一为「默认回环 + 源地址校验」。
+
+需要跨机控飞时显式放行：
+
+```bash
+./gateway serial --bind 0.0.0.0 --allow 192.168.1.20   # 地面站 IP 加入白名单，--allow 可重复
+```
 
 断线重连已内置：飞控断电/串口异常时程序不退出，指数退避 1s→2s→…→30s
 循环重开，退避期间保持 UDP 指令可收（非阻塞）。
@@ -114,10 +131,13 @@ go build -o master .
 
 相对 Stage 0 的变化：
 
-- 动态心跳超时：心跳周期 1s，**连续 3 次丢包**（第 4 秒）即判离线，弱网不误杀
-- 指数退避：离线节点的探测/告警按 1s→2s→4s→…→60s 退避，不刷屏
+- 基于经过时间计算 `miss_count`（`elapsed / 1s`），超过 3s 无心跳判离线；
+  不会因 ticker 相位或 1.0~1.9s 心跳抖动把计数清零而漏判
+- 指数退避：离线节点的探测日志按 1s→2s→4s→…→60s 退避，不刷屏；离线超过 10 分钟自动从节点表清理
+- 接口防护与兼容：`GET /api/v1/nodes` 统一返回 `{"nodes":[...]}`（与 Stage 0 一致），
+  限制单包最大 64 KiB、限制最多 1024 个节点、配置 HTTP Read/Write/Idle 超时；`-addr` 可改监听地址
 - ANSI 彩色日志：绿=上线，红=离线，黄=退避探测
-- `/metrics`：Prometheus 文本格式指标（零依赖手写），Grafana 直接抓
+- `/metrics`：Prometheus 文本格式指标（label 按 Prometheus 规范转义），Grafana 直接抓
 
 Prometheus 抓取配置（prometheus.yml）：
 
@@ -132,25 +152,47 @@ scrape_configs:
 curl http://127.0.0.1:8080/metrics   # 手动验证: fanet_nodes_online / fanet_node_miss_count{id=...}
 ```
 
-## 5. Worker 复用（零改动）
+## 5. Worker 复用（HTTP 接口不变，默认行为更安全）
 
 ```bash
 cd ../stage0/python
 python3 worker.py              # 端点和 Master 地址都不变
 ```
 
+本地优化后的 worker 变化：
+
+- **低电量默认只告警不返航**：显式加 `--enable-rtl` 才会下发 RTL；带 `COMMAND_ACK` 确认、
+  3s 未确认最多重发 2 次、60s 冷却与电量恢复迟滞（回到阈值+5% 才解锁），防止阈值抖动反复返航。
+- **弱网上报不卡采集**：心跳改由后台守护线程经持久 HTTP 长连接发送（队列满丢旧保新），
+  HTTP 超时/失败不会阻塞 MAVLink 采集循环导致超时误判离线。
+- **断流自愈与防陈旧**：等待飞控心跳带 10s 超时自动重试；某类消息超过 `--stale-after`（默认 5s）
+  未更新时对应字段置 `None` 并附 `telemetry_age_ms`，不拿旧坐标冒充实时位置。
+- **多机防混流**：默认只处理握手飞控 `target_system` 的消息（或 `--target-system` 指定 sysid），
+  JSON 带 `sys_id`。多机请为每架各起一个 worker（不同监听端口 / `mavlink-router` 分流、不同 `--node-id`）。
+
 ## 6. 真实弱网测试（上下行不对称）
+
+支持位置参数与环境变量两种方式（环境变量优先级更高）：
 
 ```bash
 cd stage1/netem
-bash asymmetric-test.sh start   # 上行: 仅 udp/14550 +200ms（其余流量直通）; 下行: 丢包 20%
-bash asymmetric-test.sh stop    # 清理所有规则（iptables 按 comment 精确删除）
+sudo bash asymmetric-test.sh start eth0 20 200ms        # 网卡 / 丢包20% / 上行延迟200ms
+sudo bash asymmetric-test.sh start bat0 30 200ms 5ms    # 再加 5ms 抖动（第4参数 delay，第5参数 jitter）
+sudo LOSS=5 DELAY=100ms bash asymmetric-test.sh start eth0   # 环境变量写法仍可用
+sudo PORT=14550 bash asymmetric-test.sh start eth0       # 可指定目标 UDP 端口（默认 14550）
+sudo bash asymmetric-test.sh stop                        # 清理全部规则
 ```
 
-原理：tc netem 只能作用于 egress；egress 延迟用 prio + u32 filter 只命中 udp/14550，
-不影响心跳 HTTP(8080) 和其它出站流量；ingress 需借 ifb 重定向后再施加 netem；
-iptables 用 `statistic --mode random` 做精确到端口的丢包，规则带
-`--comment fanet-netem`，stop 时先按完整规则删、再按 comment 兜底清残留。
+延迟与抖动传纯数字（如 `200`）会自动补 `ms` 单位。参数先校验合法性再动网卡配置；
+`start` 中途任一步失败会自动回滚已添加的规则，`stop` 幂等清理。
+
+原理与防误伤设计：
+
+- 上行（egress `$IFACE`）：prio + u32 filter 只把目的端口 `$PORT` 的 UDP 分到 netem 延迟/抖动队列，
+  其它流量直通 `1:2`（`priomap` 统一指向 band 索引 1）。
+- 下行（ingress → ifb0）：**丢包只施加在匹配 `$PORT`（源或目的端口）的 UDP 上**，
+  其余下行流量直通 `20:2`——不会再把 SSH(22)、HTTP(8080) 的下行包一起丢掉导致远程断连。
+- 不叠加 iptables 随机丢包（早期版本两处各 20% 叠加成 36%，失真；`stop` 仍兼容清理旧 iptables 规则）。
 
 ## 7. 联调验证清单
 
