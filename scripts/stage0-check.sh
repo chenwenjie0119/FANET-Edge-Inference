@@ -27,11 +27,11 @@ if [ -z "${IN_WSL:-}" ] && [ "$(uname -s 2>/dev/null)" != "Linux" ]; then
     case "$_wsl_root" in
         /mnt/*) : ;;
         /[A-Za-z]/*)
-            _drv=$(printf '%s' "${_wsl_root#/}" | cut -c1 | tr 'A-Z' 'a-z')
+            _drv=$(printf '%s' "${_wsl_root#/}" | cut -c1 | tr '[:upper:]' '[:lower:]')
             _wsl_root="/mnt/$_drv/${_wsl_root#/?/}"
             ;;
         [A-Za-z]:/*)
-            _drv=$(printf '%s' "${_wsl_root%%:*}" | tr 'A-Z' 'a-z')
+            _drv=$(printf '%s' "${_wsl_root%%:*}" | tr '[:upper:]' '[:lower:]')
             _wsl_root="/mnt/$_drv${_wsl_root#?:}"
             ;;
         *) _wsl_root="" ;;
@@ -72,8 +72,11 @@ if command -v gcc >/dev/null 2>&1; then
     if gcc -O2 -Wall -Wextra -o "$BUILD/stage0/udp_gateway" stage0/c/udp_gateway.c 2>"$BUILD/stage0/cc.log"; then
         pass "udp_gateway 编译通过"
         [ -s "$BUILD/stage0/cc.log" ] && { info "编译告警："; sed 's/^/       /' "$BUILD/stage0/cc.log"; }
-        "$BUILD/stage0/udp_gateway" --help >/dev/null 2>&1 \
-            && pass "udp_gateway --help 冒烟通过" || fail "udp_gateway --help 返回非 0"
+        if "$BUILD/stage0/udp_gateway" --help >/dev/null 2>&1; then
+            pass "udp_gateway --help 冒烟通过"
+        else
+            fail "udp_gateway --help 返回非 0"
+        fi
     else
         fail "udp_gateway 编译失败："
         sed 's/^/       /' "$BUILD/stage0/cc.log"
@@ -81,8 +84,11 @@ if command -v gcc >/dev/null 2>&1; then
 
     if gcc -O2 -Wall -Wextra -Werror -o "$BUILD/stage1/gateway" stage1/c/gateway.c 2>"$BUILD/stage1/cc.log"; then
         pass "stage1 gateway 编译零告警通过 (-Wall -Wextra -Werror)"
-        "$BUILD/stage1/gateway" --help >/dev/null 2>&1 \
-            && pass "gateway --help 冒烟通过" || fail "gateway --help 返回非 0"
+        if "$BUILD/stage1/gateway" --help >/dev/null 2>&1; then
+            pass "gateway --help 冒烟通过"
+        else
+            fail "gateway --help 返回非 0"
+        fi
         if "$BUILD/stage1/gateway" >/dev/null 2>&1; then
             fail "gateway 无参数应返回非 0"
         else
@@ -140,7 +146,11 @@ if command -v go >/dev/null 2>&1; then
     for d in stage0/go stage1/go examples/heartbeat; do
         (cd "$d" && go vet ./... && go test ./...) || ok=0
     done
-    [ "$ok" -eq 1 ] && pass "Go 三个模块 go vet + go test 全部通过" || fail "Go vet/test 存在失败项"
+    if [ "$ok" -eq 1 ]; then
+        pass "Go 三个模块 go vet + go test 全部通过"
+    else
+        fail "Go vet/test 存在失败项"
+    fi
 else
     info "未找到 go，跳过 Go 测试"
 fi

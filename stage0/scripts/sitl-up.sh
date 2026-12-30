@@ -13,8 +13,12 @@ cleanup() {
         return 0
     fi
     echo "==> shutting down"
-    [ -n "$ROUTER_PID" ] && kill "$ROUTER_PID" 2>/dev/null || true
-    [ -n "$SITL_PID" ] && kill "$SITL_PID" 2>/dev/null || true
+    if [ -n "$ROUTER_PID" ]; then
+        kill "$ROUTER_PID" 2>/dev/null || true
+    fi
+    if [ -n "$SITL_PID" ]; then
+        kill "$SITL_PID" 2>/dev/null || true
+    fi
     wait 2>/dev/null || true
 }
 trap cleanup EXIT
